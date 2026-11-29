@@ -22,7 +22,9 @@ import {
   Undo2,
   FileDiff,
   Play,
-  ClipboardList
+  ClipboardList,
+  MessageCircleQuestion,
+  CornerDownRight
 } from 'lucide-react'
 import type { AgentEvent, AgentMode, ChatItem, ConversationMeta, ImageAttachment, Project } from '@shared/types'
 import { EMPTY_USAGE } from '@shared/types'
@@ -116,6 +118,12 @@ function UserTurn({ item, canRewind, onRewind }: { item: ChatItem; canRewind: bo
   return (
     <div className="turn user">
       <div className="user-col">
+        {item.steer && <span className="mode-tag steer">Pendant la mission</span>}
+        {item.mode === 'ask' && (
+          <span className="mode-tag">
+            <MessageCircleQuestion size={11} /> Question
+          </span>
+        )}
         {item.mode === 'plan' && (
           <span className="mode-tag">
             <ClipboardList size={11} /> Plan
@@ -332,6 +340,17 @@ export function AgentPanel({ project }: { project: Project }) {
     }
   }
 
+  /** Pendant une mission : le message devient une instruction prise en compte au tour suivant */
+  const steer = async (text: string): Promise<void> => {
+    const t = text.trim()
+    if (!t || !convId) return
+    const r = await window.api.agent.steer(project.id, convId, t)
+    if (!r.ok || !r.item) return actions.toast(r.error ?? 'Instruction non transmise', 'error')
+    upsert(r.item)
+    setInput('')
+    if (inputRef.current) inputRef.current.style.height = 'auto'
+  }
+
   const send = async (text: string, override?: { mode: AgentMode; images: ImageAttachment[] }): Promise<void> => {
     const t = text.trim()
     const imgs = override?.images ?? images
@@ -345,7 +364,7 @@ export function AgentPanel({ project }: { project: Project }) {
       setImages([])
       if (inputRef.current) inputRef.current.style.height = 'auto'
     }
-    if (m === 'plan') setMode('build')
+    if (m !== 'build') setMode('build')
   }
 
   const attach = async (files: Iterable<File>): Promise<void> => {
@@ -560,8 +579,10 @@ export function AgentPanel({ project }: { project: Project }) {
             rows={1}
             placeholder={
               running
-                ? 'L’agent travaille… Échap pour l’arrêter'
-                : mode === 'plan'
+                ? 'Ajoutez une instruction pour l’agent en cours (Entrée), ou Échap pour l’arrêter'
+                : mode === 'ask'
+                  ? 'Posez une question sur le projet : l’agent lit le code et répond, sans rien modifier'
+                  : mode === 'plan'
                   ? 'Décrivez ce que vous voulez : l’agent explore et propose un plan, sans rien modifier'
                   : 'Décrivez une fonctionnalité, un bug, un déploiement… ou collez une maquette'
             }
@@ -577,13 +598,14 @@ export function AgentPanel({ project }: { project: Project }) {
               void attach(files)
             }}
             onKeyDown={(e) => {
-              if (e.key === 'Enter' && !e.shiftKey && !running) {
+              if (e.key === 'Enter' && !e.shiftKey) {
                 e.preventDefault()
-                send(input)
+                if (running) steer(input)
+                else send(input)
               }
               if (e.key === 'Tab' && e.shiftKey) {
                 e.preventDefault()
-                setMode(mode === 'plan' ? 'build' : 'plan')
+                setMode(mode === 'build' ? 'plan' : mode === 'plan' ? 'ask' : 'build')
               }
               if (e.key === 'Escape' && running && convId) window.api.agent.stop(project.id, convId)
             }}
@@ -595,6 +617,9 @@ export function AgentPanel({ project }: { project: Project }) {
               </button>
               <button role="radio" aria-checked={mode === 'plan'} className={mode === 'plan' ? 'on' : ''} onClick={() => setMode('plan')}>
                 <ClipboardList size={11} /> Plan
+              </button>
+              <button role="radio" aria-checked={mode === 'ask'} className={mode === 'ask' ? 'on' : ''} onClick={() => setMode('ask')}>
+                <MessageCircleQuestion size={11} /> Question
               </button>
             </div>
             <select
@@ -633,6 +658,11 @@ export function AgentPanel({ project }: { project: Project }) {
             <span className="composer-hint">
               <Kbd>↵</Kbd> envoyer
             </span>
+            {running && input.trim() && (
+              <button className="send-btn" onClick={() => steer(input)} data-tip="Envoyer l’instruction à l’agent en cours">
+                <CornerDownRight size={15} />
+              </button>
+            )}
             {running ? (
               <button className="send-btn stop" onClick={() => convId && window.api.agent.stop(project.id, convId)} data-tip="Arrêter  Échap">
                 <Square size={12} fill="currentColor" />

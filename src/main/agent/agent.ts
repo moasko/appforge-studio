@@ -7,7 +7,7 @@ import type { AgentEvent, AgentMode, ChatItem, ConversationMeta, Project, SendOp
 import { addUsage } from '@shared/pricing'
 import { changedSince, createCheckpoint, restoreCheckpoint } from '../services/checkpoints'
 import type { Message, ToolCall, ToolResult } from '../ai/types'
-import { createClient } from '../ai/registry'
+import { createClient, supportsVision } from '../ai/registry'
 import { getActiveProvider, loadSettings } from '../services/settings'
 import { buildSystemPrompt } from './systemPrompt'
 import { toolByName, toolSchemas } from './tools'
@@ -45,6 +45,28 @@ L'utilisateur veut d'abord valider un plan. Dans ce tour :
 - Puis réponds avec un plan précis et numéroté : objectif, fichiers à créer ou modifier (chemins exacts), étapes dans l'ordre, commandes de vérification, risques et questions ouvertes.
 - Ne commence pas l'implémentation : l'utilisateur cliquera sur « Exécuter le plan ».`
 
+const ASK_PROMPT = `# MODE QUESTION (lecture seule)
+L'utilisateur pose une question ou veut une explication. Lis le code si nécessaire avec les outils de lecture, puis réponds clairement et précisément (fichiers et lignes à l'appui). Ne modifie rien et ne lance aucune commande.`
+
+/**
+ * Noms d'outils que les modèles (surtout locaux) inventent souvent : on les redirige
+ * vers le bon outil au lieu de bloquer la mission sur « outil inconnu ».
+ */
+const TOOL_ALIASES: Record<string, string> = {
+  bash: 'run_command', shell: 'run_command', terminal: 'run_command', exec: 'run_command', execute_command: 'run_command', run: 'run_command', cmd: 'run_command', powershell: 'run_command',
+  ls: 'list_files', list_dir: 'list_files', list_directory: 'list_files', dir: 'list_files',
+  cat: 'read_file', read: 'read_file', open_file: 'read_file', view_file: 'read_file',
+  grep: 'search', search_files: 'search', find: 'search', ripgrep: 'search', search_code: 'search',
+  create_file: 'write_file', write: 'write_file', save_file: 'write_file',
+  str_replace: 'edit_file', replace_in_file: 'edit_file', modify_file: 'edit_file', update_file: 'edit_file',
+  delete_file: 'delete_path', remove_file: 'delete_path', rm: 'delete_path',
+  rename_file: 'move_path', move_file: 'move_path', mv: 'move_path',
+  screenshot: 'preview_screenshot', capture: 'preview_screenshot',
+  fetch: 'http_request', curl: 'http_request', http: 'http_request',
+  git_status: 'git', git_diff: 'git', git_commit: 'git', git_log: 'git',
+  run_tests: 'verify_project', typecheck: 'verify_project', lint: 'verify_project', build: 'verify_project'
+}
+
 export const sessionsDir = (projectId: string): string => path.join(app.getPath('userData'), 'sessions', projectId)
 
 export const RESUME_PROMPT =
@@ -64,6 +86,12 @@ export class AgentSession {
   private updatedAt = Date.now()
   private usage: UsageTotals = { ...EMPTY_USAGE }
   private mode: AgentMode = 'build'
+  /** Le modèle de la mission en cours lit-il les images ? */
+  private vision = true
+  /** Instructions envoyées pendant une mission, injectées au tour suivant */
+  private pendingSteer: ChatItem[] = []
+  /** Erreurs répétées d'un même appel d'outil (détection de boucle) */
+  private failures = new Map<string, number>()
   private abort: AbortController | null = null
   private approvals = new Map<string, (ok: boolean) => void>()
   private activeRun: { startedAt: number } | null = null
@@ -209,7 +237,14 @@ export class AgentSession {
     const signal = this.abort.signal
 
     this.mode = opts.mode ?? 'build'
+    this.vision = supportsVision(provider)
+    this.failures.clear()
     const images = opts.images?.length ? opts.images.slice(0, 8) : undefined
+    const modelImages = this.vision ? images : undefined
+    const imageNote =
+      images && !this.vision
+        ? `\n\n[${images.length} image(s) jointe(s) non transmise(s) : le modèle « ${provider.model} » ne lit pas les images. Travaille à partir de la description écrite ; si elle manque, déduis une interface raisonnable et signale-le.]`
+        : ''
     const userItem: ChatItem = { id: randomUUID(), role: 'user', text, images, mode: this.mode, createdAt: Date.now() }
     try {
       userItem.checkpoint = await createCheckpoint(this.project.id, this.project.path)
@@ -219,7 +254,7 @@ export class AgentSession {
     if (!this.items.some((i) => i.role === 'user')) this.title = titleFrom(text)
     this.interruptedAt = null
     this.items.push(userItem)
-    this.history.push({ role: 'user', content: text, images, id: userItem.id })
+    this.history.push({ role: 'user', content: text + imageNote, images: modelImages, id: userItem.id })
     this.emit({ type: 'start', runId, startedAt: Date.now() })
     this.emit({ type: 'assistant-item', runId, item: userItem })
 
@@ -230,6 +265,7 @@ export class AgentSession {
     let segments = 0
     let iterations = 0
     let emptyRetries = 0
+    let questionNudges = 0
     let netRetries = 0
     let reason = 'terminé'
 
@@ -237,11 +273,12 @@ export class AgentSession {
     // garde le cache du fournisseur valide (une mise à jour de la mémoire en cours de route
     // est déjà connue du modèle par le résultat de l'outil).
     const prompt = buildSystemPrompt(this.project, provider)
-    const planning = this.mode === 'plan'
-    const systemDynamic = planning ? [prompt.dynamic, PLAN_PROMPT].filter(Boolean).join('\n\n') : prompt.dynamic
+    const readOnly = this.mode !== 'build'
+    const modePrompt = this.mode === 'plan' ? PLAN_PROMPT : this.mode === 'ask' ? ASK_PROMPT : ''
+    const systemDynamic = [prompt.dynamic, modePrompt].filter(Boolean).join('\n\n')
     // En mode prompt (JSON dans le texte), un patch multi-lignes est trop fragile : edit_file seulement
     const tools = toolSchemas(isLocal).filter(
-      (t) => !(provider.toolMode === 'prompt' && t.name === 'apply_patch') && (!planning || toolByName(t.name)?.risk === 'read')
+      (t) => !(provider.toolMode === 'prompt' && t.name === 'apply_patch') && (!readOnly || toolByName(t.name)?.risk === 'read')
     )
 
     try {
@@ -280,6 +317,7 @@ export class AgentSession {
           this.save()
         }
         iterations++
+        this.injectSteer(runId)
         this.compact(isLocal ? 90_000 : COMPACT_BUDGET_CHARS, provider.id)
 
         const item: ChatItem = { id: randomUUID(), role: 'assistant', text: '', reasoning: '', toolCalls: [], createdAt: Date.now() }
@@ -354,6 +392,19 @@ export class AgentSession {
             continue
           }
           this.emit({ type: 'assistant-item', runId, item })
+          if (this.pendingSteer.length) continue // l'utilisateur a ajouté une instruction : on la traite
+          // Mission non surveillée : une question à l'utilisateur ne doit pas arrêter le travail
+          const asksUser = this.mode === 'build' && isAutopilot && /\?\s*$/.test(turn.text.trim().slice(-300)) && questionNudges < 2
+          if (asksUser) {
+            questionNudges++
+            this.history.push({
+              role: 'user',
+              content:
+                'Mission non surveillée : personne ne peut répondre maintenant. Choisis toi-même l’option la plus raisonnable, annonce-la en une ligne, et continue jusqu’au résultat complet et vérifié.'
+            })
+            this.emit({ type: 'status', runId, message: 'Question sans réponse possible : l’agent choisit l’option raisonnable et continue.' })
+            continue
+          }
           break // tâche terminée
         }
 
@@ -413,7 +464,11 @@ export class AgentSession {
         Object.assign(view, patch)
         this.emit({ type: 'tool-update', runId, itemId: item.id, call: { ...view } })
       }
-      const tool = toolByName(call.name)
+      const tool = toolByName(call.name) ?? toolByName(TOOL_ALIASES[call.name.toLowerCase()] ?? '')
+      if (tool && tool.schema.name !== call.name) {
+        adaptAliasInput(call, tool.schema.name)
+        update({ name: call.name, input: call.input }) // la carte affiche l'outil réellement utilisé
+      }
       if (!tool || call.invalid) {
         const msg = !tool
           ? `Outil inconnu "${call.name}". Outils disponibles : ${toolSchemas().map((t) => t.name).join(', ')}`
@@ -430,8 +485,11 @@ export class AgentSession {
       }
 
       const risk = riskOf(tool, call.input)
-      if (this.mode === 'plan' && risk !== 'read') {
-        const msg = 'Mode plan : seules les lectures sont autorisées. Présente ton plan, l’utilisateur le validera.'
+      if (this.mode !== 'build' && risk !== 'read') {
+        const msg =
+          this.mode === 'plan'
+            ? 'Mode plan : seules les lectures sont autorisées. Présente ton plan, l’utilisateur le validera.'
+            : 'Mode question : lecture seule. Réponds sans modifier le projet.'
         update({ status: 'denied', output: msg })
         results[idx] = { id: call.id, name: call.name, content: msg, isError: true }
         return
@@ -467,14 +525,27 @@ export class AgentSession {
           },
           onStatus: (message) => this.emit({ type: 'status', runId, message })
         })
-        const text = typeof out === 'string' ? out : out.text
-        const images = typeof out === 'string' ? undefined : out.images
+        let text = typeof out === 'string' ? out : out.text
+        let images = typeof out === 'string' ? undefined : out.images
+        if (images?.length && !this.vision) {
+          // Modèle texte seul : le rapport textuel (structure, erreurs, débordements) suffit
+          images = undefined
+          text += '\n[Capture non transmise : ce modèle ne lit pas les images. Fie-toi au rapport ci-dessus.]'
+        }
         update({ status: 'done', output: clip(text, 20_000) })
         results[idx] = { id: call.id, name: call.name, content: clip(text, 30_000), ...(images?.length ? { images } : {}) }
       } catch (err) {
         const msg = (err as Error).message ?? String(err)
         update({ status: 'error', output: msg })
-        results[idx] = { id: call.id, name: call.name, content: `Erreur: ${msg}`, isError: true }
+        // Même appel, même échec, encore et encore : on pousse le modèle à changer d'approche
+        const key = call.name + JSON.stringify(call.input)
+        const n = (this.failures.get(key) ?? 0) + 1
+        this.failures.set(key, n)
+        const hint =
+          n >= 3
+            ? `\n\nCet appel exact a échoué ${n} fois. Ne le répète pas : change d'approche (relis le fichier ou les logs, vérifie le chemin et le dossier, essaie une autre commande ou un autre outil, ou contourne le problème et note-le).`
+            : ''
+        results[idx] = { id: call.id, name: call.name, content: `Erreur: ${msg}${hint}`, isError: true }
       }
     }
 
@@ -525,6 +596,25 @@ export class AgentSession {
     }
   }
 
+  /** Instruction envoyée pendant la mission : affichée tout de suite, prise en compte au tour suivant. */
+  steer(text: string): ChatItem {
+    const item: ChatItem = { id: randomUUID(), role: 'user', text, steer: true, createdAt: Date.now() }
+    this.pendingSteer.push(item)
+    this.items.push(item)
+    return item
+  }
+
+  private injectSteer(runId: string): void {
+    if (!this.pendingSteer.length) return
+    const notes = this.pendingSteer.splice(0)
+    this.history.push({
+      role: 'user',
+      content: `Nouvelle instruction de l'utilisateur pendant la mission (prends-la en compte maintenant, sans perdre ce qui est fait) :\n${notes.map((n) => `- ${n.text}`).join('\n')}`,
+      id: notes[0].id
+    })
+    this.emit({ type: 'status', runId, message: 'Nouvelle instruction prise en compte.' })
+  }
+
   /**
    * Chaque capture coûte des tokens à chaque tour : seules les 3 plus récentes restent
    * dans l'historique (les plus anciennes sont remplacées par une mention).
@@ -563,6 +653,19 @@ export interface RewindResult {
   files?: { restored: number; removed: number; missing: number }
   /** false si le message avait déjà été compacté : seul l'affichage a été coupé */
   historyCut: boolean
+}
+
+/** Arguments d'un alias (ex. bash {cmd}) ramenés au schéma de l'outil réel (run_command {command}). */
+function adaptAliasInput(call: ToolCall, real: string): void {
+  const i = call.input
+  const pick = (...keys: string[]): unknown => keys.map((k) => i[k]).find((v) => v !== undefined)
+  if (real === 'run_command' && i.command === undefined) i.command = pick('cmd', 'script', 'code', 'input')
+  if ((real === 'read_file' || real === 'write_file' || real === 'edit_file' || real === 'delete_path') && i.path === undefined)
+    i.path = pick('file', 'file_path', 'filename', 'filepath', 'target')
+  if (real === 'search' && i.pattern === undefined) i.pattern = pick('query', 'regex', 'text', 'q')
+  if (real === 'write_file' && i.content === undefined) i.content = pick('text', 'data', 'body')
+  if (real === 'git' && i.action === undefined) i.action = call.name.replace(/^git_/, '')
+  call.name = real
 }
 
 function titleFrom(text: string): string {

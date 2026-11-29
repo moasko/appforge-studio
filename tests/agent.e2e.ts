@@ -24,6 +24,7 @@ import { httpRequest } from '../src/main/agent/tools/netTools'
 import { readFile } from '../src/main/agent/tools/fsTools'
 import { riskOf } from '../src/main/agent/tools/types'
 import { designGuide } from '../src/main/agent/guides'
+import { gitTool, movePath, verifyProject } from '../src/main/agent/tools/devTools'
 
 const BASE = path.join(os.tmpdir(), 'appforge-tests')
 const USERDATA = path.join(BASE, 'userData')
@@ -41,6 +42,7 @@ const SCRIPT: (Call[] | string)[] = [
   [{ name: 'run_command', args: { command: 'format c:' } }],
   [{ name: 'read_file', args: { path: '../../outside.txt' } }],
   [{ name: 'tool_inexistant', args: {} }],
+  [{ name: 'bash', args: { cmd: 'node -e "console.log(6*7)"' } }],
   'Terminé.'
 ]
 
@@ -154,6 +156,9 @@ async function run(mode: 'native' | 'prompt'): Promise<void> {
   assert.equal(results.get('read_file')![1].status, 'error')
   assert.match(results.get('read_file')![1].output, /hors du projet/)
   assert.equal(results.get('tool_inexistant')?.[0]?.status, 'error')
+  // Alias : « bash {cmd} » exécuté comme run_command {command}
+  assert.equal(results.get('run_command')?.[2]?.status, 'done', 'alias bash → run_command')
+  assert.match(results.get('run_command')![2].output, /42/)
 
   // Les résultats d'outils sont bien renvoyés au modèle
   assert.ok(lastMessages.some((m) => m.includes('AppForge')), 'le modèle doit recevoir les résultats')
@@ -209,6 +214,28 @@ async function checkToolGuards(): Promise<void> {
   assert.match(out, /ligne coupée/)
 
   assert.match(designGuide({ root: dir }), /Nouvelle direction/)
+
+  // verify_project : contrôle en échec, erreurs TypeScript extraites et regroupées par fichier
+  const proj = path.join(BASE, 'verify')
+  fs.rmSync(proj, { recursive: true, force: true })
+  fs.mkdirSync(path.join(proj, 'mobile'), { recursive: true })
+  fs.writeFileSync(
+    path.join(proj, 'mobile', 'package.json'),
+    JSON.stringify({ scripts: { typecheck: `node -e "console.log('app/index.tsx(12,5): error TS2322: Type string is not assignable to type number.');process.exit(2)"` } })
+  )
+  const ctx = { root: proj, project: { id: 'v', name: 'v', path: proj, createdAt: 0 }, signal: new AbortController().signal, onOutput: () => {}, onStatus: () => {} }
+  const report = (await verifyProject.run({}, ctx as never)) as string
+  assert.match(report, /1 contrôle\(s\) en échec/)
+  assert.match(report, /mobile\/app\/index\.tsx:12 TS2322/)
+
+  // move_path + git : renommer puis commiter sans passer par le shell
+  fs.writeFileSync(path.join(proj, 'a.txt'), 'a')
+  await movePath.run({ from: 'a.txt', to: 'docs/b.txt' }, ctx as never)
+  assert.ok(fs.existsSync(path.join(proj, 'docs', 'b.txt')))
+  const committed = (await gitTool.run({ action: 'commit', message: 'test: commit' }, ctx as never)) as string
+  assert.match(committed, /test: commit/)
+  assert.equal(riskOf(gitTool, { action: 'commit' }), 'write')
+  assert.equal(riskOf(gitTool, { action: 'status' }), 'read')
   assert.match(designGuide({ root: dir, designMemory: '- Sobre, dense, éditorial' }), /Itération sur la direction existante/)
 }
 

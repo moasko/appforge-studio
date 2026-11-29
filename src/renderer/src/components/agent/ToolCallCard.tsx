@@ -2,7 +2,7 @@ import { Fragment, useMemo, useState } from 'react'
 import type { LucideIcon } from 'lucide-react'
 import {
   ListTodo, Boxes, FolderTree, FileText, Search, FilePlus2, FilePen, FileDiff, Trash2, TerminalSquare, Play, ScrollText, Square, Cpu, Globe,
-  Brain, Check, X, Loader2, ShieldQuestion, Ban, ChevronRight, Wrench, Camera, BookOpen
+  Brain, Check, X, Loader2, ShieldQuestion, Ban, ChevronRight, Wrench, Camera, BookOpen, ShieldCheck, Info, GitBranch, MoveRight
 } from 'lucide-react'
 import type { ToolCallView } from '@shared/types'
 import { actions } from '../../store/appStore'
@@ -28,7 +28,11 @@ const META: Record<string, { icon: LucideIcon; verb: string }> = {
   list_processes: { icon: Cpu, verb: 'Services' },
   http_request: { icon: Globe, verb: 'Requête' },
   preview_screenshot: { icon: Camera, verb: 'Capture' },
-  guide: { icon: BookOpen, verb: 'Guide' }
+  guide: { icon: BookOpen, verb: 'Guide' },
+  verify_project: { icon: ShieldCheck, verb: 'Vérifie' },
+  project_info: { icon: Info, verb: 'Projet' },
+  git: { icon: GitBranch, verb: 'Git' },
+  move_path: { icon: MoveRight, verb: 'Déplace' }
 }
 
 const s = (v: unknown): string => (typeof v === 'string' ? v : '')
@@ -47,6 +51,12 @@ function target(c: ToolCallView): string {
       return `${s(i.path) || s(i.url) || '/'}${i.theme === 'dark' ? ' · sombre' : ''}${i.width ? ` · ${s(i.width)} px` : ''}`
     case 'guide':
       return s(i.topic)
+    case 'verify_project':
+      return `${s(i.scope) || 'tout'}${Array.isArray(i.checks) ? ' · ' + (i.checks as string[]).join(', ') : ''}`
+    case 'git':
+      return `${s(i.action)}${i.message ? ' · ' + s(i.message) : ''}${i.path ? ' · ' + s(i.path) : ''}`
+    case 'move_path':
+      return `${s(i.from)} → ${s(i.to)}`
     case 'search':
       return `/${s(i.pattern)}/`
     case 'update_plan':

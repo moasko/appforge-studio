@@ -3212,3 +3212,8 @@ table.env td {
   font-size: 12px;
   line-height: 1.5;
 }
+
+.mode-tag.steer {
+  background: rgba(94, 168, 255, 0.14);
+  color: var(--info);
+}

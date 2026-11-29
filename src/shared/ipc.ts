@@ -26,6 +26,7 @@ export const IPC = {
   agentApprove: 'agent:approve',
   agentHistory: 'agent:history',
   agentRewind: 'agent:rewind',
+  agentSteer: 'agent:steer',
   convList: 'conv:list',
   convCreate: 'conv:create',
   convRename: 'conv:rename',

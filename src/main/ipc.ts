@@ -120,6 +120,13 @@ export function registerIpc(getWin: () => BrowserWindow | null): AgentManager {
     const s = agents.get(projectId, conversationId)
     return { items: s.getItems(), running: s.running, startedAt: s.startedAt, usage: s.getUsage() }
   })
+  ipcMain.handle(IPC.agentSteer, (_e, projectId: string, conversationId: string, text: string) => {
+    const s = agents.get(projectId, conversationId)
+    if (!s.running) return { ok: false, error: 'Aucune mission en cours dans cette conversation.' }
+    const t = String(text ?? '').trim()
+    if (!t) return { ok: false, error: 'Message vide.' }
+    return { ok: true, item: s.steer(t) }
+  })
   ipcMain.handle(IPC.agentRewind, async (_e, projectId: string, conversationId: string, itemId: string, restoreCode: boolean) => {
     // Restaurer les fichiers pendant qu'un agent du même projet écrit corromprait le projet
     const busy = agents.running(projectId)

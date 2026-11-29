@@ -4,6 +4,17 @@ import { AnthropicClient, listAnthropicModels } from './anthropic'
 import { OpenAICompatClient, listOpenAIModels } from './openaiCompat'
 
 /** Point d'entrée unique : ajouter un fournisseur = ajouter un case ici. */
+/**
+ * Le modèle lit-il les images ? Claude et les modèles OpenAI récents oui ; pour les autres
+ * (modèles locaux surtout), on se fie au nom : un modèle texte seul ne reçoit pas d'image.
+ */
+export function supportsVision(p: ProviderConfig): boolean {
+  if (p.kind === 'anthropic') return true
+  const m = p.model.toLowerCase()
+  if (p.kind === 'openai') return /gpt-4o|gpt-4\.1|gpt-5|o3|o4/.test(m)
+  return /vision|vl\b|-vl|llava|pixtral|gemma-?3|gemma-?4|llama-?4|llama3\.2-vision|minicpm-v|moondream|qwen2\.5-?vl|qwen3-?vl|claude|gemini|gpt-4o|gpt-4\.1|gpt-5|mistral-small-3|internvl|granite-vision/.test(m)
+}
+
 export function createClient(cfg: ProviderConfig): LLMClient {
   if (!cfg.model) throw new Error(`Aucun modèle sélectionné pour « ${cfg.name} ». Ouvrez les réglages.`)
   switch (cfg.kind) {

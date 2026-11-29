@@ -68,6 +68,9 @@ const api = {
       invoke<void>(IPC.agentApprove, projectId, conversationId, callId, ok),
     history: (projectId: string, conversationId: string) =>
       invoke<{ items: ChatItem[]; running: boolean; startedAt: number | null; usage: UsageTotals }>(IPC.agentHistory, projectId, conversationId),
+    /** Instruction ajoutée pendant une mission en cours (prise en compte au tour suivant) */
+    steer: (projectId: string, conversationId: string, text: string) =>
+      invoke<{ ok: boolean; error?: string; item?: ChatItem }>(IPC.agentSteer, projectId, conversationId, text),
     rewind: (projectId: string, conversationId: string, itemId: string, restoreCode: boolean) =>
       invoke<{
         ok: boolean

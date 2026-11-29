@@ -8,6 +8,7 @@ import { applyPatch } from './patchTools'
 import { memoryDelete, memorySave, memorySearch } from './memoryTools'
 import { guideTool } from './guideTool'
 import { previewScreenshot } from './previewTool'
+import { gitTool, movePath, projectInfo, verifyProject } from './devTools'
 
 /** Registre des outils de l'agent. Ajouter un outil = l'importer et l'ajouter ici. */
 export const TOOLS: AgentTool[] = [
@@ -30,6 +31,10 @@ export const TOOLS: AgentTool[] = [
   listProcesses,
   httpRequest,
   previewScreenshot,
+  verifyProject,
+  projectInfo,
+  gitTool,
+  movePath,
   guideTool
 ]
 
@@ -38,7 +43,7 @@ export const toolByName = (name: string): AgentTool | undefined => TOOLS.find((t
  * compact = modèles locaux : descriptions réduites à leur 1re phrase et outils secondaires retirés,
  * pour diviser par ~3 le nombre de tokens à traiter à chaque tour.
  */
-const SECONDARY = new Set(['list_processes', 'delete_path', 'apply_patch', 'memory_delete'])
+const SECONDARY = new Set(['list_processes', 'delete_path', 'apply_patch', 'memory_delete', 'git', 'move_path'])
 export const toolSchemas = (compact = false): ToolSchema[] =>
   TOOLS.filter((t) => !compact || !SECONDARY.has(t.schema.name)).map((t) =>
     compact

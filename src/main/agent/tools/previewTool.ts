@@ -11,6 +11,51 @@ import { num, str, type AgentTool } from './types'
 
 const DEFAULT_WEB = 'http://localhost:8081'
 
+interface LayoutReport {
+  textLength: number
+  scrollWidth: number
+  scrollHeight: number
+  texts: { t: string; size: number; weight: string; y: number }[]
+  smallTargets: string[]
+  clipped: string[]
+  offscreen: string[]
+}
+
+/** Exécuté dans la page capturée : structure visible, débordements, cibles tactiles trop petites. */
+const LAYOUT_PROBE = `(() => {
+  const vw = window.innerWidth
+  const visible = (el) => { const r = el.getBoundingClientRect(); const s = getComputedStyle(el); return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.opacity !== '0' }
+  const label = (el) => (el.innerText || el.getAttribute('aria-label') || el.tagName).trim().replace(/\\s+/g, ' ').slice(0, 40)
+  const texts = []
+  const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT)
+  while (walker.nextNode() && texts.length < 30) {
+    const n = walker.currentNode; const t = n.textContent.trim(); const el = n.parentElement
+    if (!t || !el || !visible(el)) continue
+    const s = getComputedStyle(el)
+    texts.push({ t: t.slice(0, 60), size: parseFloat(s.fontSize), weight: s.fontWeight, y: Math.round(el.getBoundingClientRect().top) })
+  }
+  const clickable = [...document.querySelectorAll('button, a, [role=button], [tabindex]:not([tabindex="-1"]), input, select, textarea')].filter(visible)
+  const smallTargets = clickable.filter((el) => { const r = el.getBoundingClientRect(); return r.width < 44 || r.height < 44 }).slice(0, 8).map((el) => { const r = el.getBoundingClientRect(); return label(el) + ' (' + Math.round(r.width) + '×' + Math.round(r.height) + ')' })
+  const all = [...document.body.querySelectorAll('*')].filter(visible)
+  const clipped = all.filter((el) => el.children.length === 0 && el.scrollWidth > el.clientWidth + 1 && getComputedStyle(el).overflow !== 'visible' && el.innerText).slice(0, 6).map(label)
+  const offscreen = all.filter((el) => { const r = el.getBoundingClientRect(); return el.children.length === 0 && (r.right > vw + 1 || r.left < -1) }).slice(0, 6).map(label)
+  return { textLength: document.body.innerText.trim().length, scrollWidth: document.documentElement.scrollWidth, scrollHeight: document.documentElement.scrollHeight, texts, smallTargets, clipped, offscreen }
+})()`
+
+function describeLayout(l: LayoutReport, width: number): string {
+  if (!l.textLength) return 'Page vide : aucun texte visible (écran blanc, erreur de rendu ou chargement non terminé).'
+  const out = [`Hauteur du contenu : ${l.scrollHeight} px.`]
+  if (l.scrollWidth > width + 1) out.push(`⚠ Débordement horizontal : le contenu fait ${l.scrollWidth} px pour ${width} px d'écran.`)
+  if (l.offscreen.length) out.push(`⚠ Éléments hors de l'écran : ${l.offscreen.join(' ; ')}`)
+  if (l.clipped.length) out.push(`⚠ Textes coupés : ${l.clipped.join(' ; ')}`)
+  if (l.smallTargets.length) out.push(`⚠ Cibles tactiles < 44 px : ${l.smallTargets.join(' ; ')}`)
+  out.push(
+    'Textes visibles (du haut vers le bas, taille/graisse) :\n' +
+      l.texts.sort((a, b) => a.y - b.y).map((t) => `- « ${t.t} » ${Math.round(t.size)} px/${t.weight}`).join('\n')
+  )
+  return out.join('\n')
+}
+
 function webUrlFor(projectId: string): string | null {
   const procs = processManager.list(projectId).filter((p) => p.status === 'running')
   const urls = procs.flatMap((p) => p.urls).filter((u) => /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)/.test(u))
@@ -79,11 +124,14 @@ export const previewScreenshot: AgentTool = {
         )
       }
       await new Promise((r) => setTimeout(r, Math.min(15_000, Math.max(500, num(input.wait_ms, 2500)))))
+      // Rapport de mise en page lisible par tous les modèles, y compris ceux qui ne voient pas les images
+      const layout = (await win.webContents.executeJavaScript(LAYOUT_PROBE, true).catch(() => null)) as LayoutReport | null
       const image = await win.webContents.capturePage()
       if (image.isEmpty()) throw new Error('Capture vide : la page ne s’est pas encore affichée. Réessaie avec wait_ms plus grand.')
       const jpeg = image.resize({ width }).toJPEG(80)
       const report = [
         `Capture de ${target} (${width}×${height}, thème ${dark ? 'sombre' : 'clair'}).`,
+        layout ? describeLayout(layout, width) : '',
         errors.length ? `Erreurs de la console (${errors.length}) :\n- ${errors.join('\n- ')}` : 'Aucune erreur dans la console.',
         'Regarde la capture : hiérarchie, espacements, contraste, textes coupés, éléments hors de l’écran. Corrige puis reprends une capture si besoin.'
       ].join('\n')

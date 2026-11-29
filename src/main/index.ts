@@ -6,8 +6,9 @@ import { detectLocalProviders } from './services/localDetect'
 
 let win: BrowserWindow | null = null
 
-// DEBUG TEMPORAIRE
-if (!app.isPackaged) app.commandLine.appendSwitch('remote-debugging-port', '9223')
+// Port de débogage en développement uniquement (jamais dans l'installable).
+// APPFORGE_DEBUG_PORT permet de lancer une instance de test à côté de l'instance de travail.
+if (!app.isPackaged) app.commandLine.appendSwitch('remote-debugging-port', process.env.APPFORGE_DEBUG_PORT || '9223')
 
 function createWindow(): void {
   win = new BrowserWindow({

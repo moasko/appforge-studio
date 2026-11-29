@@ -303,8 +303,8 @@ export interface ImageAttachment {
   data: string
 }
 
-/** build : l'agent agit ; plan : lecture seule, il propose un plan à valider */
-export type AgentMode = 'build' | 'plan'
+/** build : l'agent agit ; plan : lecture seule, il propose un plan à valider ; ask : lecture seule, il répond */
+export type AgentMode = 'build' | 'plan' | 'ask'
 
 export interface SendOptions {
   mode?: AgentMode
@@ -343,6 +343,8 @@ export interface ChatItem {
   mode?: AgentMode
   /** Message utilisateur : point de restauration pris juste avant le tour */
   checkpoint?: string
+  /** Message utilisateur envoyé pendant qu'une mission tournait (pris en compte au tour suivant) */
+  steer?: boolean
   /** Message utilisateur : fichiers modifiés pendant le tour (relatifs, '/') */
   changedFiles?: string[]
   /** Raisonnement du modèle (thinking Claude, reasoning_content) : affiché, jamais renvoyé au fournisseur */
