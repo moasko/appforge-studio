@@ -170,7 +170,10 @@ export const gitTool: AgentTool = {
       const message = str(input.message).trim()
       if (!message) throw new Error('message requis')
       await git(['add', '-A'], root)
-      const r = await git(['commit', '-m', message, '--no-verify'], root)
+      // Sans identité Git configurée (machine neuve, CI), git refuse de commiter : identité de repli
+      const hasIdentity = (await git(['config', 'user.email'], root)).out.trim() !== ''
+      const identity = hasIdentity ? [] : ['-c', 'user.name=AppForge Agent', '-c', 'user.email=agent@appforge.local']
+      const r = await git([...identity, 'commit', '-m', message, '--no-verify'], root)
       if (!r.ok && /nothing to commit/.test(r.out)) return 'Rien à commiter : arbre de travail propre.'
       if (!r.ok) throw new Error(r.out)
       return (await git(['log', '--oneline', '-n', '1'], root)).out
