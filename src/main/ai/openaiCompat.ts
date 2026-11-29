@@ -63,7 +63,8 @@ export class OpenAICompatClient implements LLMClient {
         } else {
           out.push({
             role: 'assistant',
-            content: m.text || null,
+            // Jamais null : Ollama refuse « invalid message content type: <nil> » (OpenAI accepte "")
+            content: m.text || '',
             ...(m.toolCalls.length
               ? {
                   tool_calls: m.toolCalls.map((c) => ({

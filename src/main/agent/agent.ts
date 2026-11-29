@@ -423,8 +423,15 @@ export class AgentSession {
 
         if (!turn.toolCalls.length) {
           if (turn.stop === 'max_tokens') {
-            // Réponse coupée : on demande la suite sans intervention
-            this.history.push({ role: 'user', content: 'Ta réponse a été coupée (limite de tokens). Continue exactement où tu t’es arrêté.' })
+            // Réponse coupée : on demande la suite sans intervention. Coupée pendant le raisonnement,
+            // sans aucun texte : le message vide est retiré (inutile, et refusé par certains serveurs).
+            if (!turn.text.trim()) this.history.pop()
+            this.history.push({
+              role: 'user',
+              content: turn.text.trim()
+                ? 'Ta réponse a été coupée (limite de tokens). Continue exactement où tu t’es arrêté.'
+                : 'Ta réflexion a atteint la limite de tokens avant toute réponse. Réfléchis plus brièvement et agis directement (appel d’outil ou réponse).'
+            })
             continue
           }
           if (!turn.text.trim() && emptyRetries++ < 2) {

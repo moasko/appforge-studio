@@ -69,6 +69,11 @@ function fakeLLM(mode: 'native' | 'prompt') {
         return res.end(JSON.stringify({ object: 'list', data: [{ id: 'fake', object: 'model' }] }))
       }
       const parsed = JSON.parse(body)
+      // Comme Ollama : un message au contenu null est refusé (« invalid message content type: <nil> »)
+      if (parsed.messages.some((m: { content: unknown }) => m.content === null || m.content === undefined)) {
+        res.writeHead(400, { 'Content-Type': 'application/json' })
+        return res.end(JSON.stringify({ error: { message: 'invalid message content type: <nil>' } }))
+      }
       const last = parsed.messages[parsed.messages.length - 1]
       lastMessages.push(String(last.content ?? ''))
       const s = SCRIPT[Math.min(step++, SCRIPT.length - 1)]
@@ -83,7 +88,8 @@ function fakeLLM(mode: 'native' | 'prompt') {
         for (const part of text.match(/[\s\S]{1,7}/g) ?? []) send(chunk({ content: part }))
         send(chunk({}, 'stop'))
       } else {
-        send(chunk({ role: 'assistant', content: 'Étape. ' }))
+        // Une étape sur deux sans texte : comme un modèle local qui répond uniquement par un appel d'outil
+        if (step % 2) send(chunk({ role: 'assistant', content: 'Étape. ' }))
         s.forEach((c, i) => {
           // Arguments envoyés en deux morceaux pour éprouver le recollage
           const args = JSON.stringify(c.args)
