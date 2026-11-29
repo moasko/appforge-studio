@@ -175,6 +175,7 @@ export function AgentPanel({ project }: { project: Project }) {
   const convId = useStore((s) => s.conversationId)
   const usage = useStore((s) => s.usage)
   const running = useStore((s) => s.agentRunning && s.agentConversationId === s.conversationId && s.agentProjectId === project.id)
+  const anyRunning = useStore((s) => s.agentRunning)
   const startedAt = useStore((s) => s.agentStartedAt)
   const elapsed = useElapsed(running ? startedAt : null)
   const pending = useStore((s) => s.pendingPrompt)
@@ -367,6 +368,8 @@ export function AgentPanel({ project }: { project: Project }) {
     inputRef.current?.focus()
     if (r.files) {
       actions.toast(`Code restauré : ${r.files.restored} fichier(s) remis, ${r.files.removed} supprimé(s)`, 'success')
+      if (r.files.missing)
+        actions.toast(`${r.files.missing} fichier(s) n’ont pas pu être restaurés (contenu introuvable) et sont restés tels quels.`, 'error')
       actions.refreshTree()
     } else actions.toast('Conversation ramenée avant ce message', 'success')
     if (r.historyCut === false) actions.toast('Ce message était déjà résumé dans le contexte du modèle : seul l’affichage a été coupé.')
@@ -442,7 +445,7 @@ export function AgentPanel({ project }: { project: Project }) {
 
           {items.map((it, idx) => {
             if (it.role === 'user')
-              return <UserTurn key={it.id} item={it} canRewind={!running && !getState().agentRunning} onRewind={(code) => rewind(it, code)} />
+              return <UserTurn key={it.id} item={it} canRewind={!anyRunning} onRewind={(code) => rewind(it, code)} />
             if (it.role === 'system')
               return (
                 <div key={it.id} className="turn">

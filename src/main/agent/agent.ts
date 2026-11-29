@@ -11,7 +11,7 @@ import { createClient } from '../ai/registry'
 import { getActiveProvider, loadSettings } from '../services/settings'
 import { buildSystemPrompt } from './systemPrompt'
 import { toolByName, toolSchemas } from './tools'
-import { clip, validateInput } from './tools/types'
+import { clip, riskOf, validateInput } from './tools/types'
 
 type Emit = (e: AgentEvent) => void
 
@@ -28,6 +28,12 @@ interface Persisted {
 /** En autopilote, la limite d'itérations est repoussée par segments (mission de nuit). */
 const AUTOPILOT_MAX_SEGMENTS = 20
 const AUTOPILOT_MAX_MS = 12 * 3600_000
+/**
+ * Taille d'historique (en caractères, ~4 par token) au-delà de laquelle les anciens résultats
+ * d'outils sont raccourcis. Chaque tour renvoie tout l'historique : le garder sous ~60k tokens
+ * limite le coût, et la compaction par paliers (jusqu'à 70 %) préserve le cache entre deux paliers.
+ */
+const COMPACT_BUDGET_CHARS = 240_000
 /** Au-delà de cette ancienneté, une exécution interrompue n'est pas reprise automatiquement. */
 export const RESUME_MAX_AGE_MS = 24 * 3600_000
 /** Plafond du raisonnement conservé pour l'affichage (le natif complet reste dans l'historique fournisseur). */
@@ -135,16 +141,16 @@ export class AgentSession {
    * avant lui et, si demandé, les fichiers retrouvent leur état d'alors.
    * Renvoie le message retiré pour le remettre dans la zone de saisie.
    */
-  rewind(itemId: string, restoreCode: boolean): RewindResult {
+  async rewind(itemId: string, restoreCode: boolean): Promise<RewindResult> {
     if (this.running) throw new Error('Arrêtez l’agent avant de revenir en arrière.')
     const idx = this.items.findIndex((i) => i.id === itemId)
     const item = this.items[idx]
     if (!item || item.role !== 'user') throw new Error('Message introuvable.')
-    let files: { restored: number; removed: number } | undefined
+    let files: { restored: number; removed: number; missing: number } | undefined
     if (restoreCode) {
       if (!item.checkpoint) throw new Error('Pas de point de restauration pour ce message.')
-      const r = restoreCheckpoint(this.project.id, this.project.path, item.checkpoint)
-      files = { restored: r.restored, removed: r.removed }
+      const r = await restoreCheckpoint(this.project.id, this.project.path, item.checkpoint)
+      files = { restored: r.restored, removed: r.removed, missing: r.missing }
       this.emit({ type: 'files-changed', projectId: this.project.id })
     }
     // Le message a pu être retiré de l'historique par la compaction : on ne coupe alors que l'affichage
@@ -206,7 +212,7 @@ export class AgentSession {
     const images = opts.images?.length ? opts.images.slice(0, 8) : undefined
     const userItem: ChatItem = { id: randomUUID(), role: 'user', text, images, mode: this.mode, createdAt: Date.now() }
     try {
-      userItem.checkpoint = createCheckpoint(this.project.id, this.project.path)
+      userItem.checkpoint = await createCheckpoint(this.project.id, this.project.path)
     } catch {
       /* disque plein ou projet illisible : le tour continue sans point de restauration */
     }
@@ -226,6 +232,17 @@ export class AgentSession {
     let emptyRetries = 0
     let netRetries = 0
     let reason = 'terminé'
+
+    // Prompt et outils figés pour toute la mission : un préfixe identique d'un tour à l'autre
+    // garde le cache du fournisseur valide (une mise à jour de la mémoire en cours de route
+    // est déjà connue du modèle par le résultat de l'outil).
+    const prompt = buildSystemPrompt(this.project, provider)
+    const planning = this.mode === 'plan'
+    const systemDynamic = planning ? [prompt.dynamic, PLAN_PROMPT].filter(Boolean).join('\n\n') : prompt.dynamic
+    // En mode prompt (JSON dans le texte), un patch multi-lignes est trop fragile : edit_file seulement
+    const tools = toolSchemas(isLocal).filter(
+      (t) => !(provider.toolMode === 'prompt' && t.name === 'apply_patch') && (!planning || toolByName(t.name)?.risk === 'read')
+    )
 
     try {
       // La machine ne doit pas se suspendre pendant une mission de nuit
@@ -263,7 +280,7 @@ export class AgentSession {
           this.save()
         }
         iterations++
-        this.compact(isLocal ? 90_000 : 700_000, provider.id)
+        this.compact(isLocal ? 90_000 : COMPACT_BUDGET_CHARS, provider.id)
 
         const item: ChatItem = { id: randomUUID(), role: 'assistant', text: '', reasoning: '', toolCalls: [], createdAt: Date.now() }
         this.items.push(item)
@@ -271,16 +288,11 @@ export class AgentSession {
 
         let turn
         try {
-          const prompt = buildSystemPrompt(this.project, provider)
-          const planning = this.mode === 'plan'
           turn = await llm.runTurn({
             systemStatic: prompt.static,
-            systemDynamic: planning ? [prompt.dynamic, PLAN_PROMPT].filter(Boolean).join('\n\n') : prompt.dynamic,
+            systemDynamic,
             messages: this.history,
-            // En mode prompt (JSON dans le texte), un patch multi-lignes est trop fragile : edit_file seulement
-            tools: toolSchemas(isLocal).filter(
-              (t) => !(provider.toolMode === 'prompt' && t.name === 'apply_patch') && (!planning || toolByName(t.name)?.risk === 'read')
-            ),
+            tools,
             signal,
             onText: (delta) => {
               item.text += delta
@@ -362,6 +374,7 @@ export class AgentSession {
 
         const results = await this.runTools(runId, item, turn.toolCalls, signal)
         this.history.push({ role: 'tool', results })
+        this.pruneImages()
         this.emit({ type: 'files-changed', projectId: this.project.id })
         this.save()
       }
@@ -374,7 +387,7 @@ export class AgentSession {
       if (blocker !== null) powerSaveBlocker.stop(blocker)
       if (userItem.checkpoint) {
         try {
-          userItem.changedFiles = changedSince(this.project.id, this.project.path, userItem.checkpoint)
+          userItem.changedFiles = await changedSince(this.project.id, this.project.path, userItem.checkpoint)
           this.emit({ type: 'assistant-item', runId, item: userItem })
         } catch {
           /* liste indisponible : sans effet sur la tâche */
@@ -416,14 +429,15 @@ export class AgentSession {
         return
       }
 
-      if (this.mode === 'plan' && tool.risk !== 'read') {
+      const risk = riskOf(tool, call.input)
+      if (this.mode === 'plan' && risk !== 'read') {
         const msg = 'Mode plan : seules les lectures sont autorisées. Présente ton plan, l’utilisateur le validera.'
         update({ status: 'denied', output: msg })
         results[idx] = { id: call.id, name: call.name, content: msg, isError: true }
         return
       }
 
-      const needsApproval = (mode === 'ask-commands' && tool.risk === 'exec') || (mode === 'ask-all' && tool.risk !== 'read')
+      const needsApproval = (mode === 'ask-commands' && risk === 'exec') || (mode === 'ask-all' && risk !== 'read')
       if (needsApproval) {
         update({ status: 'awaiting-approval' })
         this.emit({ type: 'approval-request', runId, callId: call.id, name: call.name, input: call.input })
@@ -453,8 +467,10 @@ export class AgentSession {
           },
           onStatus: (message) => this.emit({ type: 'status', runId, message })
         })
-        update({ status: 'done', output: clip(out, 20_000) })
-        results[idx] = { id: call.id, name: call.name, content: out }
+        const text = typeof out === 'string' ? out : out.text
+        const images = typeof out === 'string' ? undefined : out.images
+        update({ status: 'done', output: clip(text, 20_000) })
+        results[idx] = { id: call.id, name: call.name, content: clip(text, 30_000), ...(images?.length ? { images } : {}) }
       } catch (err) {
         const msg = (err as Error).message ?? String(err)
         update({ status: 'error', output: msg })
@@ -463,7 +479,10 @@ export class AgentSession {
     }
 
     // Lectures concurrentes, le reste dans l'ordre
-    const reads = calls.map((c, i) => [c, i] as const).filter(([c]) => toolByName(c.name)?.risk === 'read')
+    const reads = calls.map((c, i) => [c, i] as const).filter(([c]) => {
+      const t = toolByName(c.name)
+      return !!t && !c.invalid && riskOf(t, c.input) === 'read'
+    })
     await Promise.all(reads.map(([c, i]) => runOne(c, i)))
     for (let i = 0; i < calls.length; i++) {
       if (results[i]) continue
@@ -506,6 +525,25 @@ export class AgentSession {
     }
   }
 
+  /**
+   * Chaque capture coûte des tokens à chaque tour : seules les 3 plus récentes restent
+   * dans l'historique (les plus anciennes sont remplacées par une mention).
+   */
+  private pruneImages(keep = 3): void {
+    let seen = 0
+    for (let i = this.history.length - 1; i >= 0; i--) {
+      const m = this.history[i]
+      if (m.role !== 'tool') continue
+      for (const r of m.results) {
+        if (!r.images?.length) continue
+        if (seen >= keep) {
+          delete r.images
+          r.content += '\n[ancienne capture retirée du contexte]'
+        } else seen++
+      }
+    }
+  }
+
   /** Garantit qu'un appel d'outil a toujours son résultat (après arrêt brutal). */
   private repairHistory(): void {
     const last = this.history[this.history.length - 1]
@@ -522,7 +560,7 @@ export interface RewindResult {
   text: string
   images?: ChatItem['images']
   mode?: AgentMode
-  files?: { restored: number; removed: number }
+  files?: { restored: number; removed: number; missing: number }
   /** false si le message avait déjà été compacté : seul l'affichage a été coupé */
   historyCut: boolean
 }

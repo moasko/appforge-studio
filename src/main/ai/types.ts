@@ -26,6 +26,8 @@ export interface ToolResult {
   name: string
   content: string
   isError?: boolean
+  /** Captures renvoyées au modèle (ex. preview_screenshot) */
+  images?: ImageAttachment[]
 }
 
 import type { ImageAttachment } from '@shared/types'

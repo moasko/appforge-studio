@@ -20,6 +20,10 @@ import { backendFiles } from '../src/main/agent/templates/backend'
 import { adminFiles } from '../src/main/agent/templates/admin'
 import { mobileDepsFor, mobileExtraFiles } from '../src/main/agent/templates/mobile'
 import { ARCHITECTURES } from '../src/shared/architectures'
+import { httpRequest } from '../src/main/agent/tools/netTools'
+import { readFile } from '../src/main/agent/tools/fsTools'
+import { riskOf } from '../src/main/agent/tools/types'
+import { designGuide } from '../src/main/agent/guides'
 
 const BASE = path.join(os.tmpdir(), 'appforge-tests')
 const USERDATA = path.join(BASE, 'userData')
@@ -164,7 +168,7 @@ async function run(mode: 'native' | 'prompt'): Promise<void> {
   assert.ok(userItem.changedFiles?.includes('src/hello.ts'), 'fichiers modifiés listés')
   assert.ok(session.meta.title.startsWith('Scénario'), 'titre déduit du premier message')
   assert.ok(session.getUsage().input > 0, 'consommation cumulée')
-  const back = session.rewind(userItem.id, true)
+  const back = await session.rewind(userItem.id, true)
   assert.equal(back.text, 'Scénario de test')
   assert.ok(!fs.existsSync(path.join(projectDir, 'src/hello.ts')), 'fichier créé par le tour supprimé')
   assert.equal(session.getItems().length, 0, 'conversation coupée avant le message')
@@ -191,8 +195,27 @@ function checkArchitectureTemplates(): void {
   assert.deepEqual(ARCHITECTURES.map((a) => a.id), ['static', 'local', 'api', 'api-admin'])
 }
 
+/** Garde-fous d'outils : risque selon la méthode HTTP, plafond de lecture, guide design adaptatif. */
+async function checkToolGuards(): Promise<void> {
+  assert.equal(riskOf(httpRequest, { url: 'http://x', method: 'GET' }), 'read')
+  assert.equal(riskOf(httpRequest, { url: 'http://x' }), 'read')
+  assert.equal(riskOf(httpRequest, { url: 'http://x', method: 'delete' }), 'write', 'DELETE doit compter comme écriture')
+
+  const dir = path.join(BASE, 'guards')
+  fs.mkdirSync(dir, { recursive: true })
+  fs.writeFileSync(path.join(dir, 'bundle.min.js'), 'x'.repeat(1_200_000) + '\n' + 'y'.repeat(50))
+  const out = (await readFile.run({ path: 'bundle.min.js' }, { root: dir } as never)) as string
+  assert.ok(out.length < 30_000, `read_file plafonné (reçu ${out.length})`)
+  assert.match(out, /ligne coupée/)
+
+  assert.match(designGuide({ root: dir }), /Nouvelle direction/)
+  assert.match(designGuide({ root: dir, designMemory: '- Sobre, dense, éditorial' }), /Itération sur la direction existante/)
+}
+
 async function main(): Promise<void> {
   checkArchitectureTemplates()
+  await checkToolGuards()
+  console.log('✔ garde-fous des outils')
   console.log('✔ gabarits par architecture')
   for (const mode of ['native', 'prompt'] as const) {
     const t = Date.now()

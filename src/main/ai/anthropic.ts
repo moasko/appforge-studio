@@ -52,13 +52,38 @@ export class AnthropicClient implements LLMClient {
           content: m.results.map((r) => ({
             type: 'tool_result' as const,
             tool_use_id: r.id,
-            content: r.content,
+            content: r.images?.length
+              ? [
+                  { type: 'text' as const, text: r.content },
+                  ...r.images.map((img) => ({
+                    type: 'image' as const,
+                    source: { type: 'base64' as const, media_type: img.mediaType, data: img.data }
+                  }))
+                ]
+              : r.content,
             is_error: r.isError || undefined
           }))
         })
       }
     }
     return out
+  }
+
+  /**
+   * Cache incrémental : un point de cache sur le dernier bloc du dernier message.
+   * Au tour suivant, tout l'historique déjà envoyé est relu depuis le cache (~10 % du prix)
+   * au lieu d'être refacturé en entier. 3 points au total : outils, système, historique.
+   */
+  private withHistoryCache(messages: Anthropic.MessageParam[]): Anthropic.MessageParam[] {
+    const last = messages[messages.length - 1]
+    if (!last) return messages
+    const blocks: Anthropic.ContentBlockParam[] =
+      typeof last.content === 'string' ? [{ type: 'text', text: last.content }] : [...(last.content as Anthropic.ContentBlockParam[])]
+    const i = blocks.length - 1
+    // Les blocs de raisonnement n'acceptent pas cache_control
+    if (i < 0 || blocks[i].type === 'thinking' || blocks[i].type === 'redacted_thinking') return messages
+    blocks[i] = { ...blocks[i], cache_control: { type: 'ephemeral' } } as Anthropic.ContentBlockParam
+    return [...messages.slice(0, -1), { ...last, content: blocks } as Anthropic.MessageParam]
   }
 
   async runTurn(req: TurnRequest): Promise<TurnResult> {
@@ -79,6 +104,9 @@ export class AnthropicClient implements LLMClient {
     }))
 
     const isClaude5 = /claude-(opus|sonnet|fable|mythos|haiku)-5/.test(this.cfg.model)
+    // Thinking adaptatif et effort : Claude 4.6 et suivants. Les modèles plus anciens (Haiku 4.5,
+    // Sonnet 4.5…) refusent ces paramètres avec une erreur 400 : on ne les envoie pas.
+    const adaptive = isClaude5 || /claude-(opus|sonnet|haiku)-4-[6-9]/.test(this.cfg.model)
     const params = {
       model: this.cfg.model,
       max_tokens: this.cfg.maxTokens || (native ? 64000 : 32000),
@@ -89,8 +117,10 @@ export class AnthropicClient implements LLMClient {
           ]
         : [req.systemStatic, req.systemDynamic].filter(Boolean).join('\n\n'),
       tools,
-      messages: this.toParams(req.messages),
-      ...(native ? { thinking: { type: 'adaptive' as const, display: 'summarized' as const }, output_config: { effort: this.cfg.effort ?? 'high' } } : {}),
+      messages: native ? this.withHistoryCache(this.toParams(req.messages)) : this.toParams(req.messages),
+      ...(native && adaptive
+        ? { thinking: { type: 'adaptive' as const, display: 'summarized' as const }, output_config: { effort: this.cfg.effort ?? 'high' } }
+        : {}),
       ...(native && isClaude5 && !this.cfg.baseUrl ? { betas: ['server-side-fallback-2026-07-01'], fallbacks: 'default' } : {})
     }
 

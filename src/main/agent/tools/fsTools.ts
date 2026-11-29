@@ -52,10 +52,21 @@ export const readFile: AgentTool = {
     const lines = fs.readFileSync(abs, 'utf8').split('\n')
     const start = Math.max(1, num(input.offset, 1))
     const limit = num(input.limit, 800)
-    const slice = lines.slice(start - 1, start - 1 + limit)
-    const body = slice.map((l, i) => `${String(start + i).padStart(5)}| ${l}`).join('\n')
-    const more = start - 1 + limit < lines.length ? `\n… (${lines.length} lignes au total, continue avec offset=${start + limit})` : ''
-    return body + more
+    // Plafond en caractères : un fichier minifié ou généré ne doit pas inonder le contexte
+    const MAX_CHARS = 24_000
+    const MAX_LINE = 2_000
+    const out: string[] = []
+    let size = 0
+    let n = start
+    for (const raw of lines.slice(start - 1, start - 1 + limit)) {
+      const line = raw.length > MAX_LINE ? raw.slice(0, MAX_LINE) + ` … [ligne coupée, ${raw.length} caractères]` : raw
+      if (size + line.length > MAX_CHARS && out.length) break
+      out.push(`${String(n).padStart(5)}| ${line}`)
+      size += line.length + 8
+      n++
+    }
+    const more = n - 1 < lines.length ? `\n… (${lines.length} lignes au total, continue avec offset=${n})` : ''
+    return out.join('\n') + more
   }
 }
 

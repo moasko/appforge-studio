@@ -2,6 +2,8 @@ import { clip, num, str, type AgentTool } from './types'
 
 export const httpRequest: AgentTool = {
   risk: 'read',
+  // GET/HEAD/OPTIONS lisent ; toute autre méthode peut modifier des données (API locale ou production)
+  riskFor: (input) => (/^(GET|HEAD|OPTIONS)?$/i.test(String(input.method ?? '').trim()) ? 'read' : 'write'),
   schema: {
     name: 'http_request',
     description:

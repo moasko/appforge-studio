@@ -75,7 +75,7 @@ const api = {
         text?: string
         images?: ImageAttachment[]
         mode?: AgentMode
-        files?: { restored: number; removed: number }
+        files?: { restored: number; removed: number; missing: number }
         historyCut?: boolean
       }>(IPC.agentRewind, projectId, conversationId, itemId, restoreCode),
     onEvent: (cb: (e: AgentEvent) => void) => listen(IPC.agentEvent, cb)

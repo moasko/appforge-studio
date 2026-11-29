@@ -6,6 +6,8 @@ import { httpRequest, updatePlan } from './netTools'
 import { scaffoldProject } from './scaffoldTools'
 import { applyPatch } from './patchTools'
 import { memoryDelete, memorySave, memorySearch } from './memoryTools'
+import { guideTool } from './guideTool'
+import { previewScreenshot } from './previewTool'
 
 /** Registre des outils de l'agent. Ajouter un outil = l'importer et l'ajouter ici. */
 export const TOOLS: AgentTool[] = [
@@ -26,7 +28,9 @@ export const TOOLS: AgentTool[] = [
   processLogs,
   stopProcess,
   listProcesses,
-  httpRequest
+  httpRequest,
+  previewScreenshot,
+  guideTool
 ]
 
 export const toolByName = (name: string): AgentTool | undefined => TOOLS.find((t) => t.schema.name === name)

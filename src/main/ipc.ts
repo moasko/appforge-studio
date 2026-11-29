@@ -120,18 +120,23 @@ export function registerIpc(getWin: () => BrowserWindow | null): AgentManager {
     const s = agents.get(projectId, conversationId)
     return { items: s.getItems(), running: s.running, startedAt: s.startedAt, usage: s.getUsage() }
   })
-  ipcMain.handle(IPC.agentRewind, (_e, projectId: string, conversationId: string, itemId: string, restoreCode: boolean) => {
+  ipcMain.handle(IPC.agentRewind, async (_e, projectId: string, conversationId: string, itemId: string, restoreCode: boolean) => {
+    // Restaurer les fichiers pendant qu'un agent du même projet écrit corromprait le projet
+    const busy = agents.running(projectId)
+    if (busy) return { ok: false, error: `L’agent travaille dans « ${busy.meta.title} ». Arrêtez-le avant de revenir en arrière.` }
     try {
-      return { ok: true, ...agents.get(projectId, conversationId).rewind(itemId, restoreCode) }
+      return { ok: true, ...(await agents.get(projectId, conversationId).rewind(itemId, restoreCode)) }
     } catch (err) {
       return { ok: false, error: (err as Error).message }
     }
   })
   ipcMain.handle(IPC.convList, (_e, projectId: string) => agents.list(projectId))
   ipcMain.handle(IPC.convCreate, (_e, projectId: string) => agents.create(projectId))
-  ipcMain.handle(IPC.convRename, (_e, projectId: string, conversationId: string, title: string) =>
+  ipcMain.handle(IPC.convRename, (_e, projectId: string, conversationId: string, title: string) => {
+    // Une conversation supprimée entre-temps ne doit pas renaître sous un nouveau titre
+    if (!agents.list(projectId).some((c) => c.id === conversationId)) return
     agents.get(projectId, conversationId).rename(title)
-  )
+  })
   ipcMain.handle(IPC.convDelete, (_e, projectId: string, conversationId: string) => {
     try {
       agents.remove(projectId, conversationId)

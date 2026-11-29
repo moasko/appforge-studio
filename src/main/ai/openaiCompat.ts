@@ -88,6 +88,16 @@ export class OpenAICompatClient implements LLMClient {
             out.push({ role: 'tool', tool_call_id: r.id, content: (r.isError && !/^erreur/i.test(r.content) ? 'ERREUR: ' : '') + r.content })
           }
         }
+        const shots = m.results.flatMap((r) => r.images ?? [])
+        if (shots.length) {
+          out.push({
+            role: 'user',
+            content: [
+              { type: 'text' as const, text: 'Captures renvoyées par l’outil preview_screenshot :' },
+              ...shots.map((img) => ({ type: 'image_url' as const, image_url: { url: `data:${img.mediaType};base64,${img.data}` } }))
+            ]
+          })
+        }
       }
     }
     return out
