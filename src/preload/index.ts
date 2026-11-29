@@ -40,7 +40,9 @@ const api = {
     upsertProvider: (p: ProviderConfig) => invoke<AppSettings>(IPC.providerUpsert, p),
     deleteProvider: (id: string) => invoke<AppSettings>(IPC.providerDelete, id),
     testProvider: (p: ProviderConfig) => invoke<{ ok: boolean; message: string }>(IPC.providerTest, p),
-    listModels: (p: ProviderConfig) => invoke<{ ok: boolean; models: ModelInfo[]; error?: string }>(IPC.providerModels, p)
+    listModels: (p: ProviderConfig) => invoke<{ ok: boolean; models: ModelInfo[]; error?: string }>(IPC.providerModels, p),
+    /** Modèles retirés remplacés automatiquement (au démarrage ou pendant une mission) */
+    onModelsUpdated: (cb: (changes: { provider: string; from: string; to: string }[]) => void) => listen(IPC.modelsUpdated, cb)
   },
   projects: {
     list: () => invoke<Project[]>(IPC.projectsList),

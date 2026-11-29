@@ -55,5 +55,6 @@ export const IPC = {
 
   localInfo: 'local:info',
   localPull: 'local:pull',
-  localUse: 'local:use'
+  localUse: 'local:use',
+  modelsUpdated: 'models:updated'
 } as const

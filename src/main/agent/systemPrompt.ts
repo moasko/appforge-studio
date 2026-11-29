@@ -101,6 +101,7 @@ function compactPrompt(project: Project, ip: string): string {
 Projet « ${project.name} » (${project.path}). OS : ${isWin ? 'Windows, cmd.exe (chaîner avec &&)' : process.platform}. IP LAN : ${ip}.
 Règles :
 - Agis avec les outils, un appel à la fois si possible. Chemins relatifs au projet. Lis un fichier avant de le modifier.
+- « [Contexte de reprise] » dans un message : ne relis pas tout, lis seulement les fichiers modifiés qu'il liste, puis continue le plan.
 ${architectureSection(true)}
 - Code complet, sans TODO. Petites modifs : edit_file. Nouveaux fichiers : write_file.
 - Interface : guide("design") avant le premier écran ; tokens dans mobile/lib/theme.ts, aucune couleur littérale dans les écrans (garde-fou) ; quatre états par écran (chargement, vide, erreur, succès).
@@ -161,6 +162,8 @@ ${architectureSection(false)}
 - Ne termine jamais un tour sur un plan sans appel d'outil.
 
 # Exploration
+- Un message qui porte un « [Contexte de reprise] » dit tout ce qui a changé : ne réexplore pas le projet, lis seulement les fichiers qu'il liste comme modifiés depuis l'arrêt, puis continue les étapes restantes.
+- Projet inconnu : project_info d'abord, plutôt que de parcourir l'arborescence.
 - Liste d'abord les 2 à 4 fichiers les plus probables ; groupe les lectures indépendantes dans le même tour.
 - search avant de lire, puis read_file ciblé (offset/limit). Ne relis pas un fichier que tu viens d'écrire.
 

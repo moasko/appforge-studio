@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react'
 import type { AppSettings, ModelInfo, ProviderConfig, ProviderKind } from '@shared/types'
-import { PROVIDER_CATALOG } from '@shared/types'
+import { PROVIDER_CATALOG, catalogFor, recommendModel } from '@shared/types'
 import { LocalModels } from './settings/LocalModels'
 
 type Tab = 'providers' | 'local' | 'general' | 'secrets' | 'env'
@@ -166,10 +166,17 @@ function ProviderForm({
     setBusy(false)
     if (r.ok) {
       setModels(r.models)
-      setMsg(`${r.models.length} modèle(s) trouvé(s)`)
-      if (!p.model && r.models[0]) set('model', r.models[0].id)
+      setMsg(`${r.models.length} modèle(s) proposé(s) par ce fournisseur`)
+      // Sans modèle choisi : le modèle conseillé parmi ceux réellement disponibles
+      if (!p.model && r.models[0]) set('model', recommendModel(p, r.models.map((m) => m.id)) ?? r.models[0].id)
     } else setMsg('Erreur : ' + r.error)
   }
+
+  const entry = catalogFor(p)
+  const ids = models.map((m) => m.id)
+  const recommended = ids.length ? recommendModel(p, ids) : null
+  // Modèle enregistré absent de la liste réelle : retiré ou renommé par le fournisseur
+  const missing = ids.length > 0 && !!p.model && !ids.includes(p.model)
 
   useEffect(() => {
     if (p.kind === 'ollama' || p.kind === 'lmstudio' || p.kind === 'local' || initial.hasApiKey) fetchModels()
@@ -237,6 +244,25 @@ function ProviderForm({
           </label>
         )}
       </div>
+      {missing && (
+        <div className="model-alert warn">
+          Le modèle « {p.model} » n’est plus proposé par ce fournisseur (retiré ou renommé).
+          {recommended && (
+            <button className="btn small" onClick={() => set('model', recommended)}>
+              Passer à {recommended}
+            </button>
+          )}
+        </div>
+      )}
+      {!missing && recommended && recommended !== p.model && (
+        <div className="model-alert">
+          Modèle conseillé pour l’agent : <b>{recommended}</b>
+          <button className="btn small ghost" onClick={() => set('model', recommended)}>
+            Utiliser
+          </button>
+        </div>
+      )}
+      {entry?.note && <div className="small muted">{entry.note}</div>}
       {msg && <div className="small muted">{msg}</div>}
       <div className="modal-actions">
         {p.id && (
@@ -308,6 +334,14 @@ function General({ settings, onChange }: { settings: AppSettings; onChange: (s: 
             Changer
           </button>
         </div>
+      </label>
+      <label className="check">
+        <input
+          type="checkbox"
+          checked={settings.autoUpdateModels !== false}
+          onChange={(e) => save({ autoUpdateModels: e.target.checked })}
+        />
+        Remplacer automatiquement un modèle retiré par le fournisseur (vérifié au démarrage et pendant les missions ; un modèle encore proposé n’est jamais changé)
       </label>
       <label>
         Thème

@@ -3,6 +3,8 @@ import path from 'path'
 import { registerIpc } from './ipc'
 import { processManager } from './services/processManager'
 import { detectLocalProviders } from './services/localDetect'
+import { updateRetiredModels } from './services/modelUpdate'
+import { IPC } from '@shared/ipc'
 
 let win: BrowserWindow | null = null
 
@@ -52,6 +54,15 @@ app.whenReady().then(async () => {
   await detectLocalProviders().catch(() => undefined)
   const agents = registerIpc(() => win)
   createWindow()
+  // Modèles retirés par les fournisseurs : remplacés en arrière-plan, l'utilisateur est prévenu
+  updateRetiredModels()
+    .then((changes) => {
+      if (!changes.length) return
+      const notify = (): void => win?.webContents.send(IPC.modelsUpdated, changes)
+      if (win?.webContents.isLoading()) win.webContents.once('did-finish-load', () => setTimeout(notify, 1500))
+      else setTimeout(notify, 1500)
+    })
+    .catch(() => undefined)
   // Missions interrompues (crash/arrêt brutal) : l'agent reprend seul une fois l'UI prête
   setTimeout(() => {
     const n = agents.resumeInterrupted()

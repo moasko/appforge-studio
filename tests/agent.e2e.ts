@@ -20,6 +20,9 @@ import { backendFiles } from '../src/main/agent/templates/backend'
 import { adminFiles } from '../src/main/agent/templates/admin'
 import { mobileDepsFor, mobileExtraFiles } from '../src/main/agent/templates/mobile'
 import { ARCHITECTURES } from '../src/shared/architectures'
+import { PROVIDER_CATALOG, catalogFor, recommendModel } from '../src/shared/types'
+import { isModelNotFound, sameFamily } from '../src/main/services/modelUpdate'
+import { loadSettings } from '../src/main/services/settings'
 import { httpRequest } from '../src/main/agent/tools/netTools'
 import { readFile } from '../src/main/agent/tools/fsTools'
 import { riskOf } from '../src/main/agent/tools/types'
@@ -239,7 +242,149 @@ async function checkToolGuards(): Promise<void> {
   assert.match(designGuide({ root: dir, designMemory: '- Sobre, dense, éditorial' }), /Itération sur la direction existante/)
 }
 
+/** Catalogue : identifiants uniques, recommandation tirée de la liste réelle, modèles hors chat écartés. */
+function checkProviderCatalog(): void {
+  const ids = PROVIDER_CATALOG.map((c) => c.id)
+  assert.equal(new Set(ids).size, ids.length, 'identifiants de catalogue uniques')
+  for (const c of PROVIDER_CATALOG) for (const r of c.prefer ?? []) new RegExp(r, 'i') // chaque préférence est une regex valide
+  const or = { kind: 'openai-compatible' as const, baseUrl: 'https://openrouter.ai/api/v1/' }
+  assert.equal(catalogFor(or)?.id, 'openrouter', 'retrouvé par URL, barre finale comprise')
+  assert.equal(recommendModel(or, ['openai/gpt-6.2-sol', 'anthropic/claude-sonnet-5.5:batch', 'anthropic/claude-sonnet-5.5']), 'anthropic/claude-sonnet-5.5')
+  const g = { kind: 'openai-compatible' as const, baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai/' }
+  assert.equal(recommendModel(g, ['models/gemini-3.8-flash', 'models/gemini-4-neon', 'models/gemini-4-neon-tts']), 'models/gemini-4-neon')
+  assert.equal(recommendModel({ kind: 'openai-compatible', baseUrl: 'https://inconnu.example/v1' }, ['x']), null)
+}
+
+/**
+ * Modèle retiré pendant une mission : le faux fournisseur répond 404 « model does not exist »
+ * pour l'ancien modèle ; l'agent doit passer au modèle de la même famille et finir la mission.
+ */
+async function checkModelAutoUpdate(): Promise<void> {
+  assert.ok(isModelNotFound('404 The model `gpt-9` does not exist or you do not have access to it.'))
+  assert.ok(isModelNotFound('{"error":{"code":"model_not_found"}}'))
+  assert.ok(isModelNotFound('400 Invalid model: claude-sonnet-5-5'))
+  assert.ok(!isModelNotFound('401 Incorrect API key provided'))
+  assert.equal(sameFamily('demo-coder-1', ['autre', 'demo-coder-2', 'demo-coder-2-large']), 'demo-coder-2')
+  assert.equal(sameFamily('abc', ['abd']), null)
+
+  const asked: string[] = []
+  const server = http.createServer((req, res) => {
+    let body = ''
+    req.on('data', (d) => (body += d))
+    req.on('end', () => {
+      if (req.url?.endsWith('/models')) {
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        return res.end(JSON.stringify({ object: 'list', data: [{ id: 'autre-modele', object: 'model' }, { id: 'demo-coder-2', object: 'model' }] }))
+      }
+      const model = JSON.parse(body).model
+      asked.push(model)
+      if (model === 'demo-coder-1') {
+        res.writeHead(404, { 'Content-Type': 'application/json' })
+        return res.end(JSON.stringify({ error: { message: 'The model `demo-coder-1` does not exist', type: 'invalid_request_error', code: 'model_not_found' } }))
+      }
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' })
+      res.write(`data: ${JSON.stringify(chunk({ role: 'assistant', content: 'Bonjour' }))}\n\n`)
+      res.write(`data: ${JSON.stringify(chunk({}, 'stop'))}\n\n`)
+      res.end('data: [DONE]\n\n')
+    })
+  })
+  await new Promise<void>((r) => server.listen(0, r))
+  const port = (server.address() as AddressInfo).port
+  saveSettings({
+    providers: [{ id: 'm1', kind: 'openai-compatible', name: 'Perso', baseUrl: `http://127.0.0.1:${port}/v1`, apiKey: 'x', model: 'demo-coder-1', toolMode: 'native', maxTokens: 1000 }],
+    activeProviderId: 'm1',
+    approvalMode: 'autopilot',
+    maxIterations: 5,
+    workspaceDir: BASE,
+    theme: 'dark',
+    secrets: {}
+  })
+  const dir = path.join(BASE, 'model-update')
+  fs.rmSync(dir, { recursive: true, force: true })
+  fs.mkdirSync(dir, { recursive: true })
+  const events: string[] = []
+  const session = new AgentSession({ id: 'mu', name: 'mu', path: dir, createdAt: 0 }, 'c1', (e) => {
+    if (e.type === 'model-updated') events.push(`${e.change.from}→${e.change.to}`)
+    if (e.type === 'error') events.push('ERREUR ' + e.message)
+  })
+  await session.send('Salut')
+  server.close()
+  assert.deepEqual(asked, ['demo-coder-1', 'demo-coder-2'], 'une tentative avec l’ancien modèle, puis le nouveau')
+  assert.deepEqual(events, ['demo-coder-1→demo-coder-2'])
+  assert.equal(loadSettings().providers[0].model, 'demo-coder-2', 'réglage enregistré')
+  assert.equal(session.getItems().filter((i) => i.role === 'assistant').pop()?.text, 'Bonjour', 'mission terminée normalement')
+}
+
+/**
+ * Reprise sans tout relire : après un arrêt, le message suivant porte le plan, les fichiers
+ * touchés et UNIQUEMENT ceux modifiés depuis l'arrêt (ici à la main), même après un redémarrage.
+ */
+async function checkResumeContext(): Promise<void> {
+  const received: string[] = []
+  let step = 0
+  const server = http.createServer((req, res) => {
+    let body = ''
+    req.on('data', (d) => (body += d))
+    req.on('end', () => {
+      const p = JSON.parse(body)
+      const last = p.messages[p.messages.length - 1]
+      if (last.role === 'user') received.push(String(last.content))
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' })
+      const send = (c: unknown): boolean => res.write(`data: ${JSON.stringify(c)}\n\n`)
+      const s = step++
+      if (s === 0) {
+        const calls = [
+          { name: 'update_plan', args: { items: [{ text: 'Créer a.ts', status: 'done' }, { text: 'Créer l’écran', status: 'todo' }, { text: 'Vérifier', status: 'todo' }] } },
+          { name: 'write_file', args: { path: 'src/a.ts', content: 'export const a = 1\n' } }
+        ]
+        calls.forEach((c, i) => send(chunk({ tool_calls: [{ index: i, id: `r${i}`, type: 'function', function: { name: c.name, arguments: JSON.stringify(c.args) } }] })))
+        send(chunk({}, 'tool_calls'))
+      } else {
+        send(chunk({ role: 'assistant', content: s === 1 ? 'Pause : a.ts créé.' : 'Je reprends.' }))
+        send(chunk({}, 'stop'))
+      }
+      res.end('data: [DONE]\n\n')
+    })
+  })
+  await new Promise<void>((r) => server.listen(0, r))
+  saveSettings({
+    providers: [{ id: 'r1', kind: 'openai-compatible', name: 'Faux', baseUrl: `http://127.0.0.1:${(server.address() as AddressInfo).port}/v1`, apiKey: 'x', model: 'fake', toolMode: 'native', maxTokens: 1000 }],
+    activeProviderId: 'r1',
+    approvalMode: 'autopilot',
+    maxIterations: 10,
+    workspaceDir: BASE,
+    theme: 'dark',
+    secrets: {}
+  })
+  const dir = path.join(BASE, 'resume')
+  fs.rmSync(dir, { recursive: true, force: true })
+  fs.mkdirSync(path.join(dir, 'src'), { recursive: true })
+  fs.writeFileSync(path.join(dir, 'src', 'b.ts'), 'export const b = 1\n')
+  const project = { id: 'resume-test', name: 'resume', path: dir, createdAt: 0 }
+
+  await new AgentSession(project, 'c1', () => {}).send('Construis l’app')
+  fs.writeFileSync(path.join(dir, 'src', 'b.ts'), 'export const b = 2 // modifié à la main\n')
+
+  // Nouvel objet session = redémarrage de l'app : l'état de reprise vient du disque
+  await new AgentSession(project, 'c1', () => {}).send('Continue')
+  server.close()
+
+  const ctx = received[received.length - 1]
+  assert.match(ctx, /\[Contexte de reprise/)
+  assert.match(ctx, /✅ Créer a\.ts \| ⬜ Créer l’écran \| ⬜ Vérifier/, 'plan avec avancement')
+  assert.match(ctx, /Fichiers modifiés par la dernière mission : src\/a\.ts/)
+  assert.match(ctx, /depuis l’arrêt, hors de l’agent : src\/b\.ts$/m, 'seul le fichier modifié à la main est à relire')
+  assert.match(ctx, /reprends les 2 étape\(s\) non terminée\(s\)/)
+  assert.ok(!received[0].includes('Contexte de reprise'), 'pas de contexte de reprise au premier message')
+}
+
 async function main(): Promise<void> {
+  await checkResumeContext()
+  console.log('✔ reprise sans tout relire')
+  await checkModelAutoUpdate()
+  console.log('✔ modèle retiré remplacé automatiquement')
+  checkProviderCatalog()
+  console.log('✔ catalogue des fournisseurs')
   checkArchitectureTemplates()
   await checkToolGuards()
   console.log('✔ garde-fous des outils')

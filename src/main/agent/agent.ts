@@ -5,18 +5,38 @@ import { randomUUID } from 'crypto'
 import { EMPTY_USAGE } from '@shared/types'
 import type { AgentEvent, AgentMode, ChatItem, ConversationMeta, Project, SendOptions, ToolCallView, UsageTotals } from '@shared/types'
 import { addUsage } from '@shared/pricing'
-import { changedSince, createCheckpoint, restoreCheckpoint } from '../services/checkpoints'
+import { changedBetween, changedSince, createCheckpoint, restoreCheckpoint } from '../services/checkpoints'
 import type { Message, ToolCall, ToolResult } from '../ai/types'
 import { createClient, supportsVision } from '../ai/registry'
 import { getActiveProvider, loadSettings } from '../services/settings'
+import { fixMissingModel, isModelNotFound } from '../services/modelUpdate'
 import { buildSystemPrompt } from './systemPrompt'
 import { toolByName, toolSchemas } from './tools'
 import { clip, riskOf, validateInput } from './tools/types'
 
 type Emit = (e: AgentEvent) => void
 
+interface PlanStep {
+  text: string
+  status: string
+}
+
+/** Ce qu'il faut savoir pour reprendre sans tout relire : enregistré à la fin de chaque mission. */
+interface WorkState {
+  endedAt: number
+  reason: string
+  /** Fichiers modifiés par l'agent pendant cette mission */
+  touched: string[]
+  /** Point de restauration pris à la fin : sert à repérer ce qui a changé ensuite, hors de l'agent */
+  endCheckpoint?: string
+  summary: string
+}
+
 interface Persisted {
   title?: string
+  /** Dernier plan de tâches (update_plan), avec l'avancement */
+  plan?: PlanStep[]
+  work?: WorkState
   createdAt?: number
   usage?: UsageTotals
   history: Message[]
@@ -70,7 +90,7 @@ const TOOL_ALIASES: Record<string, string> = {
 export const sessionsDir = (projectId: string): string => path.join(app.getPath('userData'), 'sessions', projectId)
 
 export const RESUME_PROMPT =
-  'La session a été interrompue (crash, veille ou fermeture inattendue) pendant la tâche. Reprends exactement où tu en étais : relis l’état réel des fichiers concernés, termine ce qui reste, vérifie (typecheck, endpoints, UI) puis donne le résumé final.'
+  'La session a été interrompue (crash, veille ou fermeture inattendue) pendant la tâche. Reprends exactement où tu en étais à partir du contexte de reprise : termine les étapes restantes, vérifie (verify_project, endpoints, captures) puis donne le résumé final.'
 
 /**
  * Session d'agent liée à un projet.
@@ -86,6 +106,8 @@ export class AgentSession {
   private updatedAt = Date.now()
   private usage: UsageTotals = { ...EMPTY_USAGE }
   private mode: AgentMode = 'build'
+  private plan: PlanStep[] = []
+  private work: WorkState | null = null
   /** Le modèle de la mission en cours lit-il les images ? */
   private vision = true
   /** Instructions envoyées pendant une mission, injectées au tour suivant */
@@ -119,6 +141,8 @@ export class AgentSession {
       this.createdAt = p.createdAt ?? st.birthtimeMs
       this.updatedAt = st.mtimeMs
       this.usage = p.usage ?? { ...EMPTY_USAGE }
+      this.plan = p.plan ?? []
+      this.work = p.work ?? null
       if (p.run?.startedAt && Date.now() - p.run.startedAt < RESUME_MAX_AGE_MS) this.interruptedAt = p.run.startedAt
     } catch {
       /* nouvelle session */
@@ -132,6 +156,8 @@ export class AgentSession {
       title: this.title,
       createdAt: this.createdAt,
       usage: this.usage,
+      plan: this.plan,
+      work: this.work ?? undefined,
       history: this.history,
       items: this.items.slice(-400),
       run: this.activeRun
@@ -229,7 +255,7 @@ export class AgentSession {
     if (this.running) throw new Error('Une tâche est déjà en cours.')
     const provider = getActiveProvider()
     if (!provider) throw new Error('Aucun fournisseur IA configuré.')
-    const llm = createClient(provider)
+    let llm = createClient(provider)
     const settings = loadSettings()
     const runId = randomUUID()
     this.running = true
@@ -251,10 +277,11 @@ export class AgentSession {
     } catch {
       /* disque plein ou projet illisible : le tour continue sans point de restauration */
     }
+    const resumeNote = await this.resumeContext(userItem.checkpoint)
     if (!this.items.some((i) => i.role === 'user')) this.title = titleFrom(text)
     this.interruptedAt = null
     this.items.push(userItem)
-    this.history.push({ role: 'user', content: text + imageNote, images: modelImages, id: userItem.id })
+    this.history.push({ role: 'user', content: text + imageNote + resumeNote, images: modelImages, id: userItem.id })
     this.emit({ type: 'start', runId, startedAt: Date.now() })
     this.emit({ type: 'assistant-item', runId, item: userItem })
 
@@ -267,6 +294,7 @@ export class AgentSession {
     let emptyRetries = 0
     let questionNudges = 0
     let netRetries = 0
+    let modelFixed = false
     let reason = 'terminé'
 
     // Prompt et outils figés pour toute la mission : un préfixe identique d'un tour à l'autre
@@ -349,6 +377,20 @@ export class AgentSession {
             break
           }
           const msg = (err as Error).message ?? String(err)
+          // Modèle retiré ou renommé par le fournisseur : on passe au modèle conseillé et on relance
+          if (!modelFixed && isModelNotFound(msg)) {
+            modelFixed = true
+            const change = await fixMissingModel(provider)
+            if (change) {
+              provider.model = change.to
+              llm = createClient(provider)
+              this.items.pop()
+              iterations--
+              this.emit({ type: 'status', runId, message: `Le modèle « ${change.from} » n’existe plus chez ${change.provider} : passage à « ${change.to} », la mission continue.` })
+              this.emit({ type: 'model-updated', runId, change })
+              continue
+            }
+          }
           const retryable = /429|5\d\d|overloaded|ECONNRESET|ETIMEDOUT|fetch failed|socket|network|timeout|terminated/i.test(msg)
           this.items.pop()
           if (retryable && netRetries++ < 6) {
@@ -444,6 +486,18 @@ export class AgentSession {
           /* liste indisponible : sans effet sur la tâche */
         }
       }
+      try {
+        const last = [...this.items].reverse().find((i) => i.role === 'assistant' && i.text.trim())
+        this.work = {
+          endedAt: Date.now(),
+          reason,
+          touched: userItem.changedFiles ?? [],
+          endCheckpoint: await createCheckpoint(this.project.id, this.project.path).catch(() => undefined),
+          summary: (last?.text ?? '').slice(0, 800)
+        }
+      } catch {
+        /* état de reprise indisponible : la prochaine mission lira ce qu'il faut */
+      }
       this.repairHistory()
       this.activeRun = null
       this.running = false
@@ -525,6 +579,9 @@ export class AgentSession {
           },
           onStatus: (message) => this.emit({ type: 'status', runId, message })
         })
+        if (call.name === 'update_plan' && Array.isArray(call.input.items)) {
+          this.plan = (call.input.items as PlanStep[]).map((i) => ({ text: String(i.text), status: String(i.status) }))
+        }
         let text = typeof out === 'string' ? out : out.text
         let images = typeof out === 'string' ? undefined : out.images
         if (images?.length && !this.vision) {
@@ -594,6 +651,47 @@ export class AgentSession {
       this.history.splice(1, 2)
       while (this.history[1] && this.history[1].role === 'tool') this.history.splice(1, 1)
     }
+  }
+
+  /**
+   * Contexte de reprise : ce qui a été fait, ce qui reste, et SEULEMENT les fichiers modifiés depuis
+   * l'arrêt. Évite de relire l'arborescence et les fichiers déjà connus à chaque « continue ».
+   */
+  private async resumeContext(startCheckpoint?: string): Promise<string> {
+    const hasPast = this.history.some((m) => m.role === 'assistant')
+    if (!hasPast) return ''
+    const w = this.work
+    let external: string[] = []
+    let crashed = false
+    try {
+      if (w?.endCheckpoint && startCheckpoint) external = await changedBetween(this.project.id, w.endCheckpoint, startCheckpoint)
+      else {
+        // Arrêt brutal (crash) : pas d'état de fin ; on compare au début de la dernière mission
+        const lastUser = [...this.items].reverse().find((i) => i.role === 'user' && i.checkpoint && i.id !== this.items[this.items.length - 1]?.id)
+        if (lastUser?.checkpoint) {
+          external = await changedSince(this.project.id, this.project.path, lastUser.checkpoint)
+          crashed = true
+        }
+      }
+    } catch {
+      /* comparaison impossible : la liste reste vide */
+    }
+    const icon = (s: string): string => (s === 'done' ? '✅' : s === 'doing' ? '⏳' : '⬜')
+    const remaining = this.plan.filter((p) => p.status !== 'done')
+    const list = (files: string[]): string => (files.length ? files.slice(0, 40).join(', ') + (files.length > 40 ? ` … (+${files.length - 40})` : '') : 'aucun')
+    const lines = [
+      '',
+      '',
+      `[Contexte de reprise — mission précédente ${crashed ? 'interrompue brutalement' : `arrêtée (${w?.reason ?? 'inconnu'})`}]`,
+      this.plan.length ? `Plan : ${this.plan.map((p) => `${icon(p.status)} ${p.text}`).join(' | ')}` : '',
+      w?.touched.length ? `Fichiers modifiés par la dernière mission : ${list(w.touched)}` : '',
+      `${crashed ? 'Fichiers modifiés depuis le début de la mission interrompue' : 'Fichiers modifiés depuis l’arrêt, hors de l’agent'} : ${list(external)}`,
+      'Consignes : ne relis pas l’arborescence ni les fichiers déjà vus — l’historique de cette conversation et la mémoire sont à jour. ' +
+        (external.length ? 'Lis uniquement les fichiers listés ci-dessus comme modifiés depuis l’arrêt ; si l’un d’eux change une décision durable (architecture, design, commande, convention), mets la mémoire à jour avec memory_save. ' : '') +
+        (remaining.length ? `Puis reprends les ${remaining.length} étape(s) non terminée(s) du plan, dans l’ordre.` : 'Puis traite la demande ci-dessus.')
+    ]
+    if (external.length) this.emit({ type: 'status', runId: '', message: `Reprise : ${external.length} fichier(s) modifié(s) depuis l’arrêt, lus en priorité.` })
+    return lines.filter((l, i) => i < 2 || l).join('\n')
   }
 
   /** Instruction envoyée pendant la mission : affichée tout de suite, prise en compte au tour suivant. */

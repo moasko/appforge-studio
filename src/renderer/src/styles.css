@@ -3217,3 +3217,20 @@ table.env td {
   background: rgba(94, 168, 255, 0.14);
   color: var(--info);
 }
+
+.model-alert {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  color: var(--text-dim);
+  font-size: 12.5px;
+}
+.model-alert.warn {
+  border-color: rgba(245, 184, 75, 0.4);
+  background: rgba(245, 184, 75, 0.08);
+  color: var(--text);
+}

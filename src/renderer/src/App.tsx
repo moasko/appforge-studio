@@ -47,6 +47,20 @@ export default function App() {
     window.api.util.setTitleBarTheme(theme === 'dark')
   }, [settings?.theme])
 
+  // Modèles retirés remplacés automatiquement : on prévient et on recharge les réglages
+  useEffect(() => {
+    const announce = (changes: { provider: string; from: string; to: string }[]): void => {
+      for (const c of changes) actions.toast(`${c.provider} : « ${c.from} » n’existe plus, remplacé par « ${c.to} ».`, 'info')
+      window.api.settings.get().then(actions.setSettings)
+    }
+    const off1 = window.api.settings.onModelsUpdated(announce)
+    const off2 = window.api.agent.onEvent((e) => e.type === 'model-updated' && announce([e.change]))
+    return () => {
+      off1()
+      off2()
+    }
+  }, [])
+
   // Mission en cours suivie globalement : le chronomètre reste visible en changeant de projet
   useEffect(
     () =>

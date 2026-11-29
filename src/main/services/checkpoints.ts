@@ -138,6 +138,16 @@ export async function changedSince(projectId: string, root: string, id: string):
   return [...changed].sort()
 }
 
+/** Fichiers qui diffèrent entre deux points de restauration (ex. fin d'une mission → début de la suivante). */
+export async function changedBetween(projectId: string, fromId: string, toId: string): Promise<string[]> {
+  const [a, b] = await Promise.all([readManifest(projectId, fromId), readManifest(projectId, toId)])
+  if (!a || !b) return []
+  const changed = new Set<string>()
+  for (const [p, e] of Object.entries(b.files)) if (a.files[p]?.hash !== e.hash) changed.add(p)
+  for (const p of Object.keys(a.files)) if (!b.files[p]) changed.add(p)
+  return [...changed].sort()
+}
+
 /**
  * Remet le projet dans l'état du point de restauration. Un point est pris juste
  * avant, pour pouvoir annuler la restauration elle-même. `missing` compte les
